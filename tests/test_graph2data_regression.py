@@ -24,11 +24,13 @@ from graph2data.lines import (
 )
 from graph2data.mapping import map_curve_path_to_data, map_curve_paths_to_data, write_data_series_csv
 from graph2data.masks import _filter_components
-from graph2data.models import BoundingBox, CurvePath, CurveVisualPrototype, DataRange, LegendItem, LineComponentClassification, LineStyleCurveInstance, MarkerCurveInstance, OCRTextBox, PlotArea, Point, PrototypeBinding
+from graph2data.models import AxisDetection, AxisLine, BoundingBox, CurvePath, CurveVisualPrototype, DataRange, LegendItem, LineComponentClassification, LineStyleCurveInstance, MarkerCurveInstance, OCRTextBox, PlotArea, Point, PrototypeBinding
+from graph2data.ocr import OCRConfig, OCRDetector
 from graph2data.pipeline import _prototype_bound_curve_paths, _prototype_bound_line_style_paths, _prototype_bound_marker_paths
 from graph2data.pipeline import GraphExtractionPipeline, PipelineConfig
 from graph2data.quality import evaluate_data_series
 from graph2data.synthetic import SyntheticConfig, generate_benchmark
+from graph2data.ticks import TickSemanticParser, parse_numeric_text
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -176,6 +178,151 @@ def test_data_series_quality_metrics_compare_at_predicted_x(tmp_path):
     assert metrics["data_y_rmse"] == pytest.approx(0.2)
     assert metrics["data_y_mae"] == pytest.approx(0.2)
     assert metrics["data_r2_at_pred_x"] > 0.999
+
+
+def test_tick_semantics_parses_numeric_tick_text():
+    assert parse_numeric_text("−1.5") == pytest.approx(-1.5)
+    assert parse_numeric_text("1,234") == pytest.approx(1234.0)
+    assert parse_numeric_text("1e-3") == pytest.approx(0.001)
+    assert parse_numeric_text("10^3") == pytest.approx(1000.0)
+    assert parse_numeric_text("Curve 1") is None
+
+
+def test_ocr_postprocess_splits_spaced_numeric_labels():
+    detector = OCRDetector(OCRConfig(enable_context_numeric_split=False))
+    texts = [_ocr_text("10 12", 100.0, 120.0, width=48.0)]
+    texts[0].confidence = 1.0
+
+    processed = detector.postprocess(texts)
+
+    assert [text.text for text in processed] == ["10", "12"]
+    assert processed[0].center.x < processed[1].center.x
+    assert processed[0].confidence == pytest.approx(0.96)
+
+
+def test_ocr_postprocess_filters_symbols_vertical_text_and_dedupes():
+    detector = OCRDetector(OCRConfig(enable_context_numeric_split=False))
+    vertical = OCRTextBox(
+        text="Axis",
+        confidence=0.95,
+        polygon=[Point(100, 100), Point(100, 150), Point(88, 150), Point(88, 100)],
+        bbox=BoundingBox(88, 100, 100, 150),
+        center=Point(94, 125),
+    )
+    texts = [
+        _ocr_text("--", 50.0, 50.0, width=18.0, height=6.0),
+        vertical,
+        _ocr_text("12", 80.0, 80.0, width=20.0, height=12.0),
+        _ocr_text("12", 81.0, 81.0, width=20.0, height=12.0),
+    ]
+    texts[-1].confidence = 0.99
+
+    processed = detector.postprocess(texts)
+
+    assert [text.text for text in processed] == ["12"]
+    assert processed[0].confidence == pytest.approx(0.99)
+
+
+def test_ocr_postprocess_splits_compact_numeric_sequence_from_row_context():
+    detector = OCRDetector(OCRConfig())
+    texts = [
+        _ocr_text("-2", 100.0, 390.0),
+        _ocr_text("0", 140.0, 390.0),
+        _ocr_text("2", 180.0, 390.0),
+        _ocr_text("4", 220.0, 390.0),
+        _ocr_text("6", 260.0, 390.0),
+        _ocr_text("8", 300.0, 390.0),
+        _ocr_text("10", 340.0, 390.0),
+        _ocr_text("12", 380.0, 390.0),
+        _ocr_text("1416", 440.0, 390.0, width=46.0),
+    ]
+
+    processed = detector.postprocess(texts)
+
+    assert [text.text for text in processed] == ["-2", "0", "2", "4", "6", "8", "10", "12", "14", "16"]
+
+
+def test_ocr_postprocess_does_not_split_compact_number_without_sequence_support():
+    detector = OCRDetector(OCRConfig())
+    texts = [
+        _ocr_text("0", 100.0, 390.0),
+        _ocr_text("5", 200.0, 390.0),
+        _ocr_text("10", 300.0, 390.0),
+        _ocr_text("1012", 400.0, 390.0, width=46.0),
+    ]
+
+    processed = detector.postprocess(texts)
+
+    assert [text.text for text in processed] == ["0", "5", "10", "1012"]
+
+
+def test_tick_semantics_estimates_linear_data_range_from_ocr_boxes():
+    plot = PlotArea(BoundingBox(100.0, 50.0, 500.0, 350.0))
+    axis = AxisDetection(
+        success=True,
+        image_size=(640, 420),
+        origin=Point(100.0, 350.0),
+        x_axis=AxisLine(Point(100.0, 350.0), Point(500.0, 350.0), "horizontal", confidence=1.0),
+        y_axis=AxisLine(Point(100.0, 350.0), Point(100.0, 50.0), "vertical", confidence=1.0),
+        plot_area=plot,
+        confidence=1.0,
+    )
+    texts = [
+        _ocr_text("0", 100.0, 390.0),
+        _ocr_text("5", 300.0, 390.0),
+        _ocr_text("10", 500.0, 390.0),
+        _ocr_text("-1", 70.0, 350.0),
+        _ocr_text("0", 70.0, 275.0),
+        _ocr_text("3", 70.0, 50.0),
+        _ocr_text("Curve 1", 350.0, 120.0),
+    ]
+
+    estimate = TickSemanticParser().estimate(texts, axis)
+
+    assert estimate.data_range is not None
+    assert estimate.data_range.x_min == pytest.approx(0.0)
+    assert estimate.data_range.x_max == pytest.approx(10.0)
+    assert estimate.data_range.y_min == pytest.approx(-1.0)
+    assert estimate.data_range.y_max == pytest.approx(3.0)
+    assert estimate.x_axis.tick_count == 3
+    assert estimate.y_axis.tick_count == 3
+    assert estimate.confidence > 0.8
+
+
+def test_tick_semantics_removes_outlier_tick_labels_before_range_fit():
+    plot = PlotArea(BoundingBox(100.0, 50.0, 500.0, 350.0))
+    axis = AxisDetection(
+        success=True,
+        image_size=(640, 420),
+        origin=Point(100.0, 350.0),
+        x_axis=AxisLine(Point(100.0, 350.0), Point(500.0, 350.0), "horizontal", confidence=1.0),
+        y_axis=AxisLine(Point(100.0, 350.0), Point(100.0, 50.0), "vertical", confidence=1.0),
+        plot_area=plot,
+        confidence=1.0,
+    )
+    texts = [
+        _ocr_text("0", 100.0, 390.0),
+        _ocr_text("5", 300.0, 390.0),
+        _ocr_text("10", 500.0, 390.0),
+        _ocr_text("1012", 450.0, 390.0),
+        _ocr_text("-1", 70.0, 350.0),
+        _ocr_text("0", 70.0, 275.0),
+        _ocr_text("3", 70.0, 50.0),
+        _ocr_text("-99", 130.0, 386.0),
+    ]
+
+    estimate = TickSemanticParser().estimate(texts, axis)
+
+    assert estimate.data_range is not None
+    assert estimate.data_range.x_min == pytest.approx(0.0)
+    assert estimate.data_range.x_max == pytest.approx(10.0)
+    assert estimate.data_range.y_min == pytest.approx(-1.0)
+    assert estimate.data_range.y_max == pytest.approx(3.0)
+    assert estimate.x_axis.tick_count == 3
+    assert estimate.y_axis.tick_count == 3
+    outliers = [tick for tick in estimate.tick_labels if "tick_fit_outlier" in tick.warnings]
+    assert {tick.text for tick in outliers} >= {"1012", "-99"}
+    assert any(warning.startswith("tick_fit_outliers_removed=") for warning in estimate.warnings)
 
 
 def test_gap_linking_respects_tangent_angle_limit():
@@ -617,6 +764,22 @@ def _truth_plot_area(path: str) -> PlotArea:
     return PlotArea(BoundingBox(bbox["x_min"], bbox["y_min"], bbox["x_max"], bbox["y_max"]))
 
 
+def _ocr_text(text: str, center_x: float, center_y: float, width: float = 22.0, height: float = 14.0) -> OCRTextBox:
+    bbox = BoundingBox(center_x - width / 2, center_y - height / 2, center_x + width / 2, center_y + height / 2)
+    return OCRTextBox(
+        text=text,
+        confidence=0.95,
+        polygon=[
+            Point(bbox.x_min, bbox.y_min),
+            Point(bbox.x_max, bbox.y_min),
+            Point(bbox.x_max, bbox.y_max),
+            Point(bbox.x_min, bbox.y_max),
+        ],
+        bbox=bbox,
+        center=Point(center_x, center_y),
+    )
+
+
 def _is_gray_hex(value: str) -> bool:
     value = value.strip().lstrip("#")
     r = int(value[0:2], 16)
@@ -733,6 +896,67 @@ def test_pipeline_debug_artifacts_include_legend_items_overlay(tmp_path):
     assert Path(debug["overview"]).is_file()
     assert Path(debug["legend_items"]).is_file()
     assert isinstance(result.legend_items, list)
+
+
+def test_pipeline_uses_ocr_tick_semantics_for_mapping_when_range_is_missing(tmp_path, monkeypatch):
+    manifest = generate_benchmark(
+        str(tmp_path / "synthetic"),
+        "ocr_ticks_mapping",
+        SyntheticConfig(seed=42, n_curves=3, palette="basic", legend_inside=False),
+    )
+    plot = _truth_plot_area(manifest["truth_axes_path"]).bbox
+    x_ticks = [
+        _ocr_text("0", plot.x_min, plot.y_max + 42),
+        _ocr_text("15", plot.x_min + plot.width * 0.5, plot.y_max + 42),
+        _ocr_text("30", plot.x_max, plot.y_max + 42),
+    ]
+    y_ticks = [
+        _ocr_text("-1", plot.x_min - 30, plot.y_max),
+        _ocr_text("2", plot.x_min - 30, plot.y_max - plot.height * 0.5),
+        _ocr_text("5", plot.x_min - 30, plot.y_min),
+    ]
+
+    def fake_detect(self, image):
+        return x_ticks + y_ticks
+
+    def fake_axis_detect(self, image):
+        return AxisDetection(
+            success=True,
+            image_size=(image.shape[1], image.shape[0]),
+            origin=Point(plot.x_min, plot.y_max),
+            x_axis=AxisLine(Point(plot.x_min, plot.y_max), Point(plot.x_max, plot.y_max), "horizontal", confidence=1.0),
+            y_axis=AxisLine(Point(plot.x_min, plot.y_max), Point(plot.x_min, plot.y_min), "vertical", confidence=1.0),
+            plot_area=PlotArea(plot),
+            confidence=1.0,
+        )
+
+    monkeypatch.setattr("graph2data.pipeline.OCRDetector.detect", fake_detect)
+    monkeypatch.setattr("graph2data.pipeline.AxisDetector.detect", fake_axis_detect)
+    artifact_dir = tmp_path / "artifacts_ocr_ticks"
+    result = GraphExtractionPipeline(
+        PipelineConfig(
+            run_ocr=True,
+            run_mapping=True,
+            data_range=None,
+            artifact_dir=str(artifact_dir),
+            write_debug_artifacts=True,
+        )
+    ).run(manifest["image_path"])
+
+    assert result.data_range_estimate is not None
+    assert result.data_range_estimate.data_range is not None
+    assert result.data_range_estimate.data_range.x_min == pytest.approx(0.0, abs=0.6)
+    assert result.data_range_estimate.data_range.x_max == pytest.approx(30.0, abs=0.6)
+    assert result.data_range_estimate.data_range.y_min == pytest.approx(-1.0, abs=0.4)
+    assert result.data_range_estimate.data_range.y_max == pytest.approx(5.0, abs=0.4)
+    assert result.data_series
+    assert Path(result.artifacts["data_csv"]).is_file()
+    assert Path(result.artifacts["debug"]["tick_labels"]).is_file()
+
+    with open(result.artifacts["quality_report"], "r", encoding="utf-8") as f:
+        quality_report = json.load(f)
+    assert quality_report["tick_semantic_summary"]["available"]
+    assert quality_report["counts"]["data_series_count"] == len(result.data_series)
 
 
 def test_pipeline_debug_artifacts_include_component_classification_overlay(tmp_path):

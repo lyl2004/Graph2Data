@@ -107,9 +107,9 @@ class LinePathExtractor:
         coverage = observed_in_path / max(len(selected), 1)
         warnings = []
         if self.config.rebuild_low_coverage_paths:
-            rebuilt = _rebuild_low_coverage_path(ordered, selected, coverage, self.config)
-            if rebuilt is not None:
-                ordered, completed_ranges = rebuilt
+            low_coverage_rebuilt = _rebuild_low_coverage_path(ordered, selected, coverage, self.config)
+            if low_coverage_rebuilt is not None:
+                ordered, completed_ranges = low_coverage_rebuilt
                 warnings.append("path_rebuilt_from_skeleton_x_projection")
                 completed_count = sum(max(0, end - start + 1) for start, end in completed_ranges)
                 observed_in_path = max(0, len(ordered) - completed_count)

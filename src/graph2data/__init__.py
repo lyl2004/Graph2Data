@@ -10,7 +10,9 @@ from .models import (
     CurveVisualPrototype,
     DataPoint,
     DataRange,
+    DataRangeEstimate,
     DataSeries,
+    AxisScaleEstimate,
     LayoutRegion,
     LayoutResult,
     LegendDetection,
@@ -23,6 +25,7 @@ from .models import (
     PlotArea,
     Point,
     PrototypeBinding,
+    TickLabelCandidate,
 )
 
 __all__ = [
@@ -35,7 +38,9 @@ __all__ = [
     "CurveVisualPrototype",
     "DataPoint",
     "DataRange",
+    "DataRangeEstimate",
     "DataSeries",
+    "AxisScaleEstimate",
     "LayoutRegion",
     "LayoutResult",
     "LegendDetection",
@@ -48,4 +53,5 @@ __all__ = [
     "PlotArea",
     "Point",
     "PrototypeBinding",
+    "TickLabelCandidate",
 ]

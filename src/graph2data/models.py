@@ -71,6 +71,46 @@ class OCRTextBox:
 
 
 @dataclass
+class TickLabelCandidate:
+    tick_id: str
+    axis: str
+    text: str
+    value: float
+    bbox: BoundingBox
+    center: Point
+    confidence: float = 0.0
+    source: str = "ocr_numeric_text"
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AxisScaleEstimate:
+    axis: str
+    data_min: Optional[float] = None
+    data_max: Optional[float] = None
+    pixel_min: Optional[float] = None
+    pixel_max: Optional[float] = None
+    scale: str = "linear"
+    tick_count: int = 0
+    slope: Optional[float] = None
+    intercept: Optional[float] = None
+    r2: Optional[float] = None
+    confidence: float = 0.0
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DataRangeEstimate:
+    data_range: Optional[DataRange] = None
+    x_axis: Optional[AxisScaleEstimate] = None
+    y_axis: Optional[AxisScaleEstimate] = None
+    tick_labels: List[TickLabelCandidate] = field(default_factory=list)
+    confidence: float = 0.0
+    source: str = "ocr_tick_semantics"
+    warnings: List[str] = field(default_factory=list)
+
+
+@dataclass
 class LayoutRegion:
     region_id: str
     label: str
@@ -296,6 +336,7 @@ class PipelineResult:
     image_size: Tuple[int, int]
     axis: AxisDetection
     ocr: List[OCRTextBox] = field(default_factory=list)
+    data_range_estimate: Optional[DataRangeEstimate] = None
     layout: Optional[LayoutResult] = None
     legends: List[LegendDetection] = field(default_factory=list)
     legend_items: List[LegendItem] = field(default_factory=list)

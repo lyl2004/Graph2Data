@@ -19,6 +19,7 @@ build/
 dist/
 *.egg-info/
 *.spec
+*.whl
 
 # Local editor and OS files
 .vscode/

@@ -78,8 +78,37 @@ legend_inside_curves，排除合成图例区域:
 
 ```text
 已完成：第一版纯图形学分辨基线和 benchmark 闭环。
-正在推进：图像启发式图例检测的真实图扩展、坐标轴和 OCR 结果的稳定融合、困难曲线场景扩展。
-尚未完成：刻度 OCR 语义解析、复杂图例语义解析、复杂交叉/重叠曲线归属、CSV 校正模块作为 pipeline 后处理内核的正式复用。
+正在推进：OCR 刻度语义、图例绑定、marker/线型实例诊断和 prototype-bound data 输出。
+下一阶段主线：引入 PyTorch 的 HRNet/HigherHRNet 风格关键点 + Embedding 分组模型，专门解决纯图形学已到瓶颈的复杂交叉、同色/近灰度、虚线/点线和遮挡实例归属问题。
+尚未完成：学习型线条实例分组、遮挡区段识别、复杂图例语义解析、CSV 校正模块作为 pipeline 后处理内核的正式复用。
+```
+
+当前环境状态：
+
+```text
+基础项目环境：可用。
+项目质量门：`pytest -q` 当前 46 passed，`compileall -q src` 通过。
+GPU 硬件：NVIDIA GeForce RTX 5060 Ti，驱动 581.29，显存约 16GB。
+PyTorch GPU：已通过本地 wheel 手动安装并验证 CUDA 可用。
+当前验证版本：
+  numpy       1.26.4
+  scikit-image 0.22.0
+  torch       2.10.0+cu128
+  torchvision 0.25.0+cu128
+  CUDA        12.8，`torch.cuda.is_available()` 为 True
+```
+
+当前已知环境问题：
+
+```text
+1. `pip check` 会报告 `imagecodecs 2026.3.6 requires numpy>=2.0`。
+   当前项目必须保留 `numpy 1.26.4`，因为 `scikit-image 0.22.0` 与该版本组合已通过测试。
+   暂不因 imagecodecs 提示升级 numpy，否则会破坏 skimage 二进制兼容。
+
+2. `pip check` 会报告 `pyinstaller 6.20.0 requires pyinstaller-hooks-contrib>=2026.4`。
+   该问题只影响后续打包，不影响当前 pipeline、测试或 PyTorch 训练开发。
+
+3. PowerShell profile 中的 `Set-PSReadLineOption` 报警属于终端输出能力问题，不影响项目运行。
 ```
 
 ## 当前节点展示
@@ -184,14 +213,204 @@ temp/stage_demo_artifacts/quality/report.json
 
 当前节点已经证明基础 pipeline、benchmark 和 debug artifact 可以稳定运行。下一阶段应从“能跑通”转向“能区分真实图中的不同视觉实例”，核心目标是解决真实灰度图和论文截图中最常见的曲线归属问题。
 
-下一阶段名称：图例样本解析与曲线实例分离。
+下一阶段名称：学习型线条关键点分组与曲线实例分离。
 
 阶段目标：
 
 ```text
-把当前按颜色/灰度原型生成 mask 的流程，升级为“图例样本 -> 曲线视觉特征 -> 实例级 mask/path”的流程。
-重点解决同色或近灰度曲线、marker 曲线、虚线/点线、图例样本和绘图区曲线之间的绑定问题。
+把当前按颜色/灰度原型生成 mask 和启发式组件聚类的流程，升级为“关键点检测 -> Embedding 分组 -> LineGraph -> CurvePath/DataSeries”的学习型流程。
+重点解决同色或近灰度曲线、marker 曲线、虚线/点线、复杂交叉、局部遮挡、图例样本和绘图区曲线之间的实例归属问题。
 ```
+
+### 当前优先技术路线：HRNet/HigherHRNet 风格关键点 + Embedding 分组模型
+
+纯图形学路径已经在颜色可分、轻度交叉、短遮挡和 truth-mask 条件下形成稳定基线；当前瓶颈集中在“碎片属于哪条线”这一实例归属问题。因此下一阶段不再继续只调阈值，而是直接进入核心机器学习主干开发。
+
+模型输入：
+
+```text
+裁剪后的 plot 区域图像
++ 可选图例 prototype 条件信息
++ 可选图形学先验通道：当前 mask、skeleton、axis/legend exclusion mask
+```
+
+模型输出头：
+
+```text
+1. centerline/keypoint heatmap
+   预测曲线中心线采样点或高置信线条像素。
+
+2. embedding map
+   每个关键点位置输出 D 维嵌入向量，用于同线聚类。
+
+3. tangent/direction field
+   输出局部切线方向，辅助点排序、虚线连接和交叉处连续性判断。
+
+4. crossing head
+   检测交叉点位置，并为后续补全提供局部硬约束。
+
+5. occlusion head
+   标记被遮挡或需要补全的采样区间。
+
+6. optional style/marker head
+   预测 solid/dashed/dotted/dash-dot、marker 类型和线宽等视觉属性。
+```
+
+推荐主干：
+
+```text
+首选：HRNet / HigherHRNet 风格 backbone
+原因：持续保留高分辨率特征，对 1-3px 细线、虚线断片、marker 边缘和交叉点更友好。
+
+不采用轻量 baseline 作为主线：
+U-Net / SegFormer-B0 可作为后续消融或 fallback，但当前开发直接进入 HRNet/HigherHRNet 风格主干。
+```
+
+训练标签由 synthetic 数据直接生成：
+
+```text
+keypoint heatmap           每条曲线按 x 间隔采样的中心点
+line_id                    每个采样点所属曲线
+embedding pair             同线拉近、异线推远
+tangent vector             局部一阶方向
+crossing map               曲线交叉点
+occlusion map              可见曲线与无遮挡真值的差集
+style/marker label         来自 synthetic truth_curves.json
+```
+
+损失函数规划：
+
+```text
+L_total =
+  λ_heatmap    * Focal/BCE/Dice(centerline)
++ λ_embed      * discriminative / contrastive embedding loss
++ λ_tangent    * cosine/L1 tangent loss
++ λ_crossing   * Focal + offset regression
++ λ_occlusion  * Focal/BCE occlusion loss
++ λ_style      * CE style/marker loss
+```
+
+后处理规划：
+
+```text
+heatmap peak / ridge extraction
+-> embedding 聚类：mean-shift / DBSCAN / greedy grouping
+-> tangent field 排序和 gap 连接
+-> 输出 LineGraph
+-> 转换为现有 CurvePath / DataSeries
+-> 复用现有 mapping、quality、debug artifact、CSV 导出
+```
+
+工程结构建议：
+
+```text
+src/graph2data/ml/
+  __init__.py
+  datasets.py          # synthetic image -> supervision tensors
+  hrnet.py             # HRNet/HigherHRNet 风格 backbone
+  heads.py             # heatmap / embedding / tangent / crossing / occlusion heads
+  losses.py            # 多任务损失
+  decode.py            # heatmap + embedding -> LineGraph
+  train.py             # 训练入口
+  evaluate.py          # 分组指标和端到端指标
+  config.py            # 训练配置
+```
+
+第一阶段验收指标：
+
+```text
+synthetic line keypoint recall
+embedding grouping purity / ARI
+crossing-point localization error
+occlusion segment F1
+LineGraph -> CurvePath 后的数据坐标 RMSE
+```
+
+阶段边界：
+
+```text
+机器学习模型只替换“线条实例分组/归属”核心瓶颈。
+坐标轴、OCR、图例结构化、数据映射、质量评估和导出继续复用现有工程链路。
+```
+
+### PyTorch/HRNet GPU 依赖边界
+
+当前项目配置不再声明 PyTorch 相关依赖。`pixi.toml` 只负责基础科学计算、图像处理、OCR、测试和工程运行环境；PyTorch GPU 训练栈由使用者按本机 CUDA/驱动状态手动安装。
+
+不要通过 `pixi add pytorch torchvision torchaudio pytorch-cuda` 安装训练栈。Windows + pixi/conda 当前容易混装 CPU 版 `pytorch/torchvision` 和 CUDA 版 `torchaudio`，导致 `torch.version.cuda = None`、`torch.cuda.is_available() = False` 或 `libtorchaudio.pyd` 依赖缺失。
+
+也不要把 `torch`、`torchvision`、`lightning`、`torchmetrics`、`kornia`、`albumentations`、`einops` 写回 `[pypi-dependencies]`。此前已经验证，pixi 在同步 PyPI 依赖时可能下载大型 CUDA wheel 导致超时，或让环境元数据与实际 site-packages 不一致。当前策略是：pixi 只管基础环境，PyTorch 训练栈由当前解释器用本地 wheel 手动安装。
+
+手动安装清单：
+
+```text
+必需：
+  torch GPU 版，推荐 CUDA 12.8 / cu128 wheel
+  torchvision GPU 版，版本需与 torch 匹配
+
+建议：
+  lightning >= 2.6,<3
+  torchmetrics >= 1.9,<2
+  kornia >= 0.8,<0.9
+  albumentations >= 2.0,<3
+  einops >= 0.8,<0.9
+
+可选：
+  torchaudio GPU 版，只有确实需要音频相关 PyTorch 扩展时再安装
+```
+
+推荐采用本地 wheel 安装，避免 `pixi run` 在同步 PyPI 依赖时下载大型 CUDA 包而超时。先从 PyTorch 官方 wheel 索引下载与本机匹配的预编译包，例如 `cu128` 版本的 `torch` 和 `torchvision`，放入本地目录：
+
+```text
+local_wheels/
+  torch-2.10.0+cu128-cp312-cp312-win_amd64.whl
+  torchvision-0.25.0+cu128-cp312-cp312-win_amd64.whl
+```
+
+然后用当前 pixi 环境里的 Python 直接安装：
+
+```powershell
+.\.pixi\envs\default\python.exe -m pip install --force-reinstall ".\local_wheels\torch-2.10.0+cu128-cp312-cp312-win_amd64.whl"
+.\.pixi\envs\default\python.exe -m pip install --no-deps --force-reinstall ".\local_wheels\torchvision-0.25.0+cu128-cp312-cp312-win_amd64.whl"
+.\.pixi\envs\default\python.exe -m pip install --no-deps lightning torchmetrics kornia albumentations einops
+```
+
+重要规则：
+
+```text
+安装 torchvision 必须使用 `--no-deps`，防止 pip 重新拉取 CPU 版 torch 或升级 numpy。
+安装训练辅助库时优先使用 `--no-deps`，避免 pip 把 conda 管理的 numpy/scikit-image 二进制栈替换掉。
+不要升级 numpy 到 2.x；当前项目基线是 conda 的 numpy 1.26.4 + scikit-image 0.22.0。
+```
+
+GPU 环境验收标准：
+
+```text
+torch.version.cuda 不为 None
+torch.cuda.is_available() 为 True
+torch.cuda.get_device_name(0) 能输出本机 GPU 名称
+torchvision 能正常 import
+训练辅助库 lightning / torchmetrics / kornia / albumentations / einops 能正常 import
+```
+
+当前已验证的环境验收命令：
+
+```powershell
+.\.pixi\envs\default\python.exe -c "import numpy, skimage, torch, torchvision; print(numpy.__version__, skimage.__version__, torch.__version__, torchvision.__version__, torch.cuda.is_available())"
+
+@'
+import torch
+x = torch.randn(1024, 1024, device='cuda')
+y = x @ x
+print('cuda matmul ok', y.shape, float(y.mean().cpu()))
+'@ | .\.pixi\envs\default\python.exe -
+
+$env:PYTHONPATH='src'
+.\.pixi\envs\default\python.exe -m pytest -q
+.\.pixi\envs\default\python.exe -m compileall -q src
+```
+
+如果环境再次被 pip 依赖解析破坏，典型现象是 `numpy` 被升级到 2.x 后 `skimage` 报 `numpy.dtype size changed`，或卸载 pip numpy 后实际 Python 找不到 numpy。此时最稳妥的修复方式是删除 `.pixi\envs\default` 后重新 `pixi install --tls-root-certs native`，再按上面的本地 wheel 规则重装 torch/torchvision。
 
 优先级最高的工作主线：
 
@@ -1450,7 +1669,7 @@ data/curves.csv 存在
 低置信度区域能回传给人工修正流程
 ```
 
-当前状态：暂不作为主路径，待前述阶段稳定后进入。
+当前状态：已提升为下一阶段主路径。优先开发 PyTorch 版 HRNet/HigherHRNet 风格关键点 + Embedding 分组模型，先解决曲线实例归属；遮挡补全模型在分组模型稳定后进入。
 
 ### 阶段 0：工程化原型
 

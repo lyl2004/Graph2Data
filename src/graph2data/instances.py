@@ -201,6 +201,7 @@ def cluster_components_by_x_rank(
     members = {idx: [] for idx in range(k)}
     for component_idx, group_idx in assignments.items():
         members[group_idx].append(component_idx)
+    _assign_unranked_components_to_tracks(assignments, members, centers, k)
     y_centers = []
     for group_idx in range(k):
         indices = members[group_idx]
@@ -209,6 +210,56 @@ def cluster_components_by_x_rank(
         else:
             y_centers.append(0.0)
     return {"centers": y_centers, "assignments": assignments, "members": members, "method": "component_x_rank"}
+
+
+def _assign_unranked_components_to_tracks(
+    assignments: Dict[int, int],
+    members: Dict[int, List[int]],
+    centers: Sequence[tuple[float, float]],
+    group_count: int,
+    max_residual_px: float = 72.0,
+) -> None:
+    if group_count <= 0:
+        return
+    unassigned = [idx for idx in range(len(centers)) if idx not in assignments]
+    if not unassigned:
+        return
+    for component_idx in unassigned:
+        cx, cy = centers[component_idx]
+        best_group = None
+        best_residual = None
+        for group_idx in range(group_count):
+            group_members = members.get(group_idx, [])
+            if not group_members:
+                continue
+            predicted_y = _estimate_track_y_at_x([centers[idx] for idx in group_members], cx)
+            residual = abs(float(cy) - predicted_y)
+            if best_residual is None or residual < best_residual:
+                best_group = group_idx
+                best_residual = residual
+        if best_group is None or best_residual is None or best_residual > max_residual_px:
+            continue
+        assignments[component_idx] = best_group
+        members.setdefault(best_group, []).append(component_idx)
+
+
+def _estimate_track_y_at_x(track_points: Sequence[tuple[float, float]], x_value: float) -> float:
+    if not track_points:
+        return 0.0
+    ordered = sorted((float(x), float(y)) for x, y in track_points)
+    if len(ordered) == 1:
+        return ordered[0][1]
+    if x_value <= ordered[0][0]:
+        return ordered[0][1]
+    if x_value >= ordered[-1][0]:
+        return ordered[-1][1]
+    for (x0, y0), (x1, y1) in zip(ordered, ordered[1:]):
+        if x0 <= x_value <= x1:
+            if abs(x1 - x0) <= 1e-9:
+                return (y0 + y1) / 2.0
+            t = (float(x_value) - x0) / (x1 - x0)
+            return y0 + (y1 - y0) * t
+    return min(ordered, key=lambda item: abs(item[0] - float(x_value)))[1]
 
 
 def _trim_component_y_outliers(

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 import cv2
+import numpy as np
 
 from .axes import AxisDetector, AxisDetectorConfig
 from .colors import CurveColorExtractor
@@ -26,6 +27,7 @@ from .mapping import map_curve_paths_to_data, write_data_series_csv
 from .masks import CurveMaskExtractor
 from .models import BoundingBox, CurvePath, DataRange, Point, PrototypeBinding, PipelineResult
 from .ocr import OCRDetector
+from .ticks import TickSemanticParser
 
 
 @dataclass
@@ -41,6 +43,7 @@ class PipelineConfig:
     use_adaptive_axis_threshold: bool = False
     use_morph_axis_close: bool = False
     line_filter_marker_like_components: bool = False
+    auto_data_range_from_ticks: bool = True
 
 
 class GraphExtractionPipeline:
@@ -72,6 +75,7 @@ class GraphExtractionPipeline:
         prototype_bound_paths = []
         data_series = []
         prototype_bound_data_series = []
+        data_range_estimate = None
         legends = []
         legend_items = []
         curve_visual_prototypes = []
@@ -89,6 +93,11 @@ class GraphExtractionPipeline:
             if ocr_results:
                 layout = assign_text_to_regions(layout, ocr_results)
                 legends = legend_detector.detect(ocr_results, axis.plot_area)
+                if self.config.auto_data_range_from_ticks:
+                    try:
+                        data_range_estimate = TickSemanticParser().estimate(ocr_results, axis)
+                    except Exception as exc:
+                        warnings.append(f"Tick semantic parsing failed: {exc}")
             image_legends = legend_detector.detect_from_image(image, axis.plot_area)
             legends = _merge_legend_detections(legends + image_legends)
             if legends:
@@ -171,14 +180,19 @@ class GraphExtractionPipeline:
                 )
 
             if self.config.run_mapping:
-                if curve_paths and self.config.data_range is not None:
+                active_data_range = self.config.data_range
+                if active_data_range is None and data_range_estimate is not None:
+                    active_data_range = data_range_estimate.data_range
+                    if active_data_range is not None:
+                        warnings.append("Using OCR tick semantic data range estimate for mapping")
+                if curve_paths and active_data_range is not None:
                     try:
-                        data_series = map_curve_paths_to_data(curve_paths, axis.plot_area, self.config.data_range)
+                        data_series = map_curve_paths_to_data(curve_paths, axis.plot_area, active_data_range)
                         if prototype_bound_paths:
                             prototype_bound_data_series = map_curve_paths_to_data(
                                 prototype_bound_paths,
                                 axis.plot_area,
-                                self.config.data_range,
+                                active_data_range,
                             )
                         if self.config.artifact_dir:
                             data_dir = ensure_dir(os.path.join(self.config.artifact_dir, "data"))
@@ -192,7 +206,10 @@ class GraphExtractionPipeline:
                     except Exception as exc:
                         warnings.append(f"Data mapping failed: {exc}")
                 elif self.config.data_range is None:
-                    warnings.append("Skipping data mapping because data_range is not set")
+                    if self.config.auto_data_range_from_ticks and ocr_results:
+                        warnings.append("Skipping data mapping because OCR tick semantic data_range estimate is unavailable")
+                    else:
+                        warnings.append("Skipping data mapping because data_range is not set")
                 else:
                     warnings.append("Skipping data mapping because curve paths are not available")
 
@@ -211,6 +228,7 @@ class GraphExtractionPipeline:
                             marker_curve_instances=marker_curve_instances,
                             line_style_curve_instances=line_style_curve_instances,
                             prototype_bound_paths=prototype_bound_paths,
+                            data_range_estimate=data_range_estimate,
                         )
                     except Exception as exc:
                         warnings.append(f"Debug artifact generation failed: {exc}")
@@ -242,6 +260,7 @@ class GraphExtractionPipeline:
                         prototype_bound_paths=prototype_bound_paths,
                         data_series=data_series,
                         prototype_bound_data_series=prototype_bound_data_series,
+                        data_range_estimate=data_range_estimate,
                         warnings=warnings,
                     ),
                 )
@@ -254,6 +273,7 @@ class GraphExtractionPipeline:
             image_size=(w, h),
             axis=axis,
             ocr=ocr_results,
+            data_range_estimate=data_range_estimate,
             layout=layout,
             legends=legends,
             legend_items=legend_items,
@@ -323,6 +343,7 @@ class GraphExtractionPipeline:
         marker_curve_instances,
         line_style_curve_instances,
         prototype_bound_paths,
+        data_range_estimate=None,
     ):
         debug_dir = ensure_dir(os.path.join(self.config.artifact_dir, "debug"))
         artifacts = {}
@@ -355,6 +376,18 @@ class GraphExtractionPipeline:
             legend_items_path = os.path.join(debug_dir, "legend_items.png")
             cv2.imwrite(legend_items_path, legend_overlay)
             artifacts["legend_items"] = legend_items_path
+
+        if data_range_estimate is not None and data_range_estimate.tick_labels:
+            ticks_overlay = image.copy()
+            if axis.plot_area is not None:
+                _draw_bbox(ticks_overlay, axis.plot_area.bbox, (0, 180, 255), 2)
+            for tick in data_range_estimate.tick_labels:
+                color = (255, 0, 0) if tick.axis == "x" else (0, 0, 255)
+                _draw_bbox(ticks_overlay, tick.bbox, color, 1)
+                _draw_tick_label(ticks_overlay, tick, color)
+            ticks_path = os.path.join(debug_dir, "tick_labels.png")
+            cv2.imwrite(ticks_path, ticks_overlay)
+            artifacts["tick_labels"] = ticks_path
 
         if line_components:
             component_overlay = image.copy()
@@ -451,6 +484,7 @@ class GraphExtractionPipeline:
         prototype_bound_paths,
         data_series,
         prototype_bound_data_series,
+        data_range_estimate,
         warnings,
     ):
         path_points = sum(len(path.pixel_points_ordered) for path in curve_paths)
@@ -484,6 +518,7 @@ class GraphExtractionPipeline:
                 "legend_count": len(legends),
                 "legend_item_count": len(legend_items),
                 "curve_visual_prototype_count": len(curve_visual_prototypes),
+                "tick_label_count": len(data_range_estimate.tick_labels) if data_range_estimate is not None else 0,
                 "curve_prototype_count": len(curves),
                 "curve_mask_count": len(curve_masks),
                 "curve_path_count": len(curve_paths),
@@ -506,6 +541,8 @@ class GraphExtractionPipeline:
                 for legend in legends
             ],
             "legend_items": legend_items,
+            "data_range_estimate": data_range_estimate,
+            "tick_semantic_summary": _tick_semantic_summary(data_range_estimate),
             "line_components": line_components,
             "component_summary": _component_summary(line_components),
             "marker_candidates": marker_candidates,
@@ -613,6 +650,14 @@ def _draw_legend_item_label(image, item):
         text += f" {item.line_style}"
     cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (20, 20, 20), 2, cv2.LINE_AA)
     cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def _draw_tick_label(image, tick, color):
+    x = int(round(tick.bbox.x_min))
+    y = max(12, int(round(tick.bbox.y_min)) - 4)
+    text = f"{tick.axis}:{tick.value:g}"
+    cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (20, 20, 20), 2, cv2.LINE_AA)
+    cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA)
 
 
 def _component_class_color(class_label):
@@ -728,6 +773,30 @@ def _line_style_instance_summary(line_style_curve_instances):
     }
 
 
+def _tick_semantic_summary(data_range_estimate):
+    if data_range_estimate is None:
+        return {
+            "available": False,
+            "tick_label_count": 0,
+            "confidence": 0.0,
+            "warnings": ["tick_semantics_not_run"],
+        }
+    x_axis = data_range_estimate.x_axis
+    y_axis = data_range_estimate.y_axis
+    return {
+        "available": data_range_estimate.data_range is not None,
+        "tick_label_count": len(data_range_estimate.tick_labels),
+        "x_tick_count": x_axis.tick_count if x_axis else 0,
+        "y_tick_count": y_axis.tick_count if y_axis else 0,
+        "x_scale": x_axis.scale if x_axis else None,
+        "y_scale": y_axis.scale if y_axis else None,
+        "confidence": data_range_estimate.confidence,
+        "x_confidence": x_axis.confidence if x_axis else None,
+        "y_confidence": y_axis.confidence if y_axis else None,
+        "warnings": list(data_range_estimate.warnings),
+    }
+
+
 def _prototype_bound_path_summary(prototype_bound_paths):
     total_points = sum(len(path.pixel_points_ordered) for path in prototype_bound_paths)
     total_completed_points = sum(path.completed_pixel_count for path in prototype_bound_paths)
@@ -815,7 +884,12 @@ def _rebuild_curve_path_from_line_components(source_path, line_components, confi
         return None
     source_points = list(source_path.pixel_points_ordered)
     observed_count = max(int(source_path.observed_pixel_count or 0), len(source_points))
-    if observed_count <= 0 or len(source_points) / observed_count >= 0.55:
+    completed_ratio = _safe_ratio(int(source_path.completed_pixel_count or 0), len(source_points)) or 0.0
+    high_fragmentation = int(source_path.component_count or 0) >= 12
+    over_connected = completed_ratio >= 0.25 or _point_path_length(source_points) > max(_point_x_span(source_points) * 2.6, 1.0)
+    if observed_count <= 0:
+        return None
+    if len(source_points) / observed_count >= 0.55 and not (high_fragmentation and over_connected):
         return None
     components = [
         component
@@ -828,10 +902,16 @@ def _rebuild_curve_path_from_line_components(source_path, line_components, confi
     for component in components:
         observed_points.extend(component.path_points)
     observed_points = _compress_line_style_points(sorted(observed_points, key=lambda point: (point.x, point.y)))
-    if _point_x_span(observed_points) <= _point_x_span(source_points) * 1.15:
+    observed_points = _smooth_line_style_points(observed_points)
+    source_span = _point_x_span(source_points)
+    observed_span = _point_x_span(observed_points)
+    if not over_connected and observed_span <= source_span * 1.15:
         return None
-    points, completed_ranges, _ = _connect_line_style_points(observed_points)
-    if len(points) <= len(source_points):
+    points, completed_ranges, _ = _build_line_style_path_from_observations(observed_points, allow_projection_fit=over_connected)
+    candidate_length = _point_path_length(points)
+    if not over_connected and len(points) <= len(source_points):
+        return None
+    if over_connected and (observed_span < source_span * 0.80 or candidate_length >= _point_path_length(source_points) * 0.90):
         return None
     completed_pixel_count = sum(max(0, end - start + 1) for start, end in completed_ranges)
     return (
@@ -942,7 +1022,8 @@ def _prototype_bound_line_style_paths(visual_prototypes, prototype_bindings, lin
             continue
         used_line_instance_ids.add(binding.target_curve_id)
         observed_points = _compress_line_style_points(sorted(instance.points, key=lambda point: (point.x, point.y)))
-        points, completed_ranges, gap_stats = _connect_line_style_points(observed_points)
+        observed_points = _smooth_line_style_points(observed_points)
+        points, completed_ranges, gap_stats = _build_line_style_path_from_observations(observed_points, allow_projection_fit=False)
         confidence = min(float(binding.confidence), float(instance.confidence), float(prototype.confidence))
         warnings = [
             f"prototype_id={prototype.prototype_id}",
@@ -955,6 +1036,8 @@ def _prototype_bound_line_style_paths(visual_prototypes, prototype_bindings, lin
             warnings.append(f"line_style_gaps_connected={gap_stats['connected_gap_count']}")
         if gap_stats["rejected_gap_count"]:
             warnings.append(f"line_style_gaps_rejected={gap_stats['rejected_gap_count']}")
+        if gap_stats.get("projection_fit_used"):
+            warnings.append("line_style_projection_fit")
         paths.append(
             CurvePath(
                 curve_id=f"{prototype.prototype_id}_bound_path",
@@ -972,6 +1055,24 @@ def _prototype_bound_line_style_paths(visual_prototypes, prototype_bindings, lin
             )
         )
     return paths
+
+
+def _build_line_style_path_from_observations(points, allow_projection_fit=False):
+    connected, completed_ranges, gap_stats = _connect_line_style_points(points)
+    fitted = _fit_line_style_projection_path(points) if allow_projection_fit else []
+    if fitted and allow_projection_fit:
+        observed_span = _point_x_span(points)
+        connected_sparse = len(connected) < max(80.0, observed_span * 0.55)
+        rejected_many = gap_stats["rejected_gap_count"] >= max(3, gap_stats["connected_gap_count"] + 2)
+        if connected_sparse or rejected_many:
+            return fitted, [], {
+                **gap_stats,
+                "projection_fit_used": True,
+            }
+    return connected, completed_ranges, {
+        **gap_stats,
+        "projection_fit_used": False,
+    }
 
 
 def _connect_line_style_points(points, max_gap_px=95.0, step_px=4.0):
@@ -1006,6 +1107,46 @@ def _connect_line_style_points(points, max_gap_px=95.0, step_px=4.0):
         "connected_gap_count": connected_gap_count,
         "rejected_gap_count": rejected_gap_count,
     }
+
+
+def _fit_line_style_projection_path(points, max_degree=3, min_points=24, residual_px=30.0):
+    if len(points) < min_points:
+        return []
+    ordered = sorted(points, key=lambda point: (float(point.x), float(point.y)))
+    x_values = np.array([float(point.x) for point in ordered], dtype=np.float64)
+    y_values = np.array([float(point.y) for point in ordered], dtype=np.float64)
+    x_min = float(np.min(x_values))
+    x_max = float(np.max(x_values))
+    if x_max - x_min < 30.0:
+        return []
+
+    x_norm = (x_values - x_min) / max(x_max - x_min, 1.0)
+    active = np.ones(len(ordered), dtype=bool)
+    degree = min(int(max_degree), max(1, len(ordered) // 12))
+    coeff = None
+    for _ in range(4):
+        if int(active.sum()) < max(min_points // 2, degree + 2):
+            return []
+        coeff = np.polyfit(x_norm[active], y_values[active], degree)
+        predicted = np.polyval(coeff, x_norm)
+        residuals = np.abs(predicted - y_values)
+        active_residuals = residuals[active]
+        median_residual = _median(active_residuals.tolist())
+        keep_threshold = max(float(residual_px), median_residual * 3.0)
+        next_active = residuals <= keep_threshold
+        if int(next_active.sum()) == int(active.sum()):
+            break
+        active = next_active
+    if coeff is None:
+        return []
+
+    xs = range(int(round(x_min)), int(round(x_max)) + 1)
+    fitted = []
+    for x in xs:
+        t = (float(x) - x_min) / max(x_max - x_min, 1.0)
+        y = float(np.polyval(coeff, t))
+        fitted.append(Point(float(x), y))
+    return _smooth_line_style_points(fitted, window_px=3, outlier_px=1e9)
 
 
 def _should_connect_line_style_gap(points, idx, distance, max_gap_px):
@@ -1060,10 +1201,39 @@ def _compress_line_style_points(points):
         key = int(round(float(point.x)))
         grouped.setdefault(key, []).append(float(point.y))
     compressed = [
-        Point(float(x_key), sum(y_values) / len(y_values))
+        Point(float(x_key), _median(y_values))
         for x_key, y_values in sorted(grouped.items())
     ]
     return compressed
+
+
+def _smooth_line_style_points(points, window_px=5, outlier_px=34.0):
+    if len(points) < 5:
+        return list(points)
+    smoothed = []
+    ys = [float(point.y) for point in points]
+    radius = max(1, int(window_px))
+    for idx, point in enumerate(points):
+        left = max(0, idx - radius)
+        right = min(len(points), idx + radius + 1)
+        local = ys[left:right]
+        local_median = _median(local)
+        if abs(float(point.y) - local_median) > outlier_px:
+            y_value = local_median
+        else:
+            y_value = (float(point.y) * 0.55) + (local_median * 0.45)
+        smoothed.append(Point(float(point.x), float(y_value)))
+    return smoothed
+
+
+def _median(values):
+    ordered = sorted(float(value) for value in values)
+    if not ordered:
+        return 0.0
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return float((ordered[mid - 1] + ordered[mid]) / 2.0)
 
 
 def _line_style_point_confidences(point_count, completed_ranges, observed_confidence, completed_confidence=0.35):
@@ -1436,6 +1606,11 @@ def main() -> None:
     parser.add_argument("--y_max", type=float, default=None, help="Data-space y maximum for --map_data")
     parser.add_argument("--x_scale", choices=["linear", "log10", "inverse"], default="linear")
     parser.add_argument("--y_scale", choices=["linear", "log10", "inverse"], default="linear")
+    parser.add_argument(
+        "--auto_range_from_ocr",
+        action="store_true",
+        help="Use OCR tick semantics to infer --map_data ranges when explicit bounds are omitted",
+    )
     parser.add_argument("--artifact_dir", default=None, help="Optional directory for mask/debug artifacts")
     parser.add_argument("--debug_artifacts", action="store_true", help="Write visual debug overlays to artifact_dir")
     parser.add_argument("--axis_adaptive", action="store_true", help="Use adaptive thresholding for axis detection")
@@ -1461,9 +1636,15 @@ def main() -> None:
             )
             if value is None
         ]
-        if missing:
-            parser.error("--map_data requires " + ", ".join(missing))
-        data_range = DataRange(args.x_min, args.x_max, args.y_min, args.y_max, args.x_scale, args.y_scale)
+        provided = 4 - len(missing)
+        if 0 < provided < 4:
+            parser.error("--map_data requires either all explicit x/y bounds or none of them when OCR auto-range is enabled")
+        if missing and not (args.ocr or args.auto_range_from_ocr):
+            parser.error("--map_data requires " + ", ".join(missing) + " unless --ocr or --auto_range_from_ocr is enabled")
+        if not missing:
+            data_range = DataRange(args.x_min, args.x_max, args.y_min, args.y_max, args.x_scale, args.y_scale)
+        elif args.auto_range_from_ocr:
+            args.ocr = True
 
     result = GraphExtractionPipeline(
         PipelineConfig(
@@ -1478,6 +1659,7 @@ def main() -> None:
             use_adaptive_axis_threshold=args.axis_adaptive,
             use_morph_axis_close=args.axis_morph,
             line_filter_marker_like_components=args.line_filter_marker_like,
+            auto_data_range_from_ticks=args.ocr or args.auto_range_from_ocr,
         )
     ).run(args.img)
 
